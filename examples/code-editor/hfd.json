@@ -1,9 +1,15 @@
 {
-	"app": { "dir": "." },
-	"bindingsDir": "frontend/dist/hfd",
-	"goBuild": "go build -o build/bin/hfd-code .",
+	"app": { "dir": ".", "name": "code-editor" },
+	"package": {
+		"name": "hfd-code-editor",
+		"description": "Ultra-lightweight Monaco Code Editor for Linux built with HFD"
+	},
+	"bindingsDir": "frontend/src/hfd",
+	"goBuild": "go build -o build/bin/code-editor .",
 	"frontend": {
 		"dir": "frontend",
-		"port": 5174
+		"dev": "npm run dev",
+		"build": "npm run build",
+		"port": 5173
 	}
 }

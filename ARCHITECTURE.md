@@ -38,7 +38,8 @@ hfd.on("tick", (data) => render(data))                      // receive Go events
    via `webkit_script_message_reply_return_value` — a real awaits-the-answer
    Promise, not a synthesized resolve.
 2. **Go → JS**: `webkit_web_view_evaluate_javascript("window.hfd._emit(...)")`
-   (must run on the GTK main thread, marshaled via the idle pump).
+   (must run on the GTK main thread, posted to a non-blocking queue drained
+   by `g_idle_add`).
 3. **Assets**: served through the custom URI scheme `hfd://app/...` — read
    from the app's `embed.FS` (registered via
    `webkit_web_context_register_uri_scheme`).
@@ -92,11 +93,14 @@ hfd.on("tick", (data) => render(data))                      // receive Go events
      AllowOrigins → JS error `window.hfd undefined`, 0 IPCs reach Go).
   2. URI check: every IPC carries the page URI; Go glob-matches it before
      dispatch — guards against a stray bridge living in another frame.
-  3. per-launch token: `crypto/rand` 32B hex, injected together with the
-     runtime (`window.__HFD_CONFIG`), every IPC must carry the correct token —
+  3. per-launch token: `crypto/rand` 32B hex, held in a closure around the
+     runtime (not readable by page scripts), every IPC must carry it —
      compared with `crypto/subtle.ConstantTimeCompare`. Wrong token → reject.
-  CSP: `Options.CSP` → injects `<meta http-equiv>` very early (DOCUMENT_START
-  runs before app scripts). The strict-CSP demo runs without breaking IPC.
+  CSP: `Options.CSP` → `Content-Security-Policy` header on every `hfd://`
+  response (not on DevURL pages). IPC is unaffected.
+  Navigation: the main frame may only load `hfd://app/*`, the DevURL origin,
+  `AllowOrigins` and `AllowNavigation`. The check happens on the response, so
+  the request itself is still sent; iframes are not restricted.
 - **Phase 5 scaffold ✅**: `core/webview_windows.go` (WebView2) +
   `core/webview_darwin.go` (WKWebView) + `docs/PHASE5-BACKENDS.md`
   (per-PR architecture + 12-item test plan per backend). Cross-compile

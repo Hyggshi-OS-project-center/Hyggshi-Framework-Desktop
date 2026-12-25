@@ -49,7 +49,12 @@ type Options struct {
 	// Nil (unset) → default [hfd://app/*] (+ devURL/* if DevURL is set).
 	// Empty slice → block ALL origins.
 	AllowOrigins []string
-	// CSP — Content-Security-Policy applied to the page (injecting <meta> at DOCUMENT_START).
+	// AllowNavigation — extra URI patterns the window may navigate to without
+	// getting the bridge (e.g. an OAuth login page). Other than these, only
+	// hfd://app/*, the DevURL origin and AllowOrigins can be loaded.
+	AllowNavigation []string
+	// CSP — Content-Security-Policy sent as a header with every hfd:// page.
+	// It does not cover pages from DevURL.
 	// Example: "default-src hfd://app/; script-src hfd://app/ 'unsafe-inline'".
 	// Empty → no CSP is set.
 	CSP string

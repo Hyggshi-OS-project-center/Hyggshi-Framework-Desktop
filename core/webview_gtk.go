@@ -8,12 +8,14 @@ package hfd
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
 #include <jsc/jsc.h>
+#include <libsoup/soup.h>
 #include <stdlib.h>
 #include <stdint.h>
 
 extern void hfdGoOnScriptMessage(char *payload, char *uri, void *jscCtx, void *reply);
 extern void hfdGoOnSchemeRequest(void *request);
-extern void hfdGoOnPump(void);
+extern void hfdGoOnIdle(void);
+extern int hfdGoOnNavigate(char *uri);
 extern void hfdGoOnWindowClosed(void);
 extern void hfdGoOnMenu(char *action);
 
@@ -26,12 +28,32 @@ static GtkWidget                *hfdBox  = NULL;   // vbox holding the menu + we
 static GtkWidget                *hfdMenuBar = NULL; // replaceable via SetMenu
 
 static void hfdWindowDestroy(GtkWidget *w, gpointer data) {
+	hfdWin = NULL;
 	hfdGoOnWindowClosed();
 	gtk_main_quit();
 }
 
 static void hfdSchemeRequestCallback(WebKitURISchemeRequest *request, gpointer data) {
 	hfdGoOnSchemeRequest((void *)request);
+}
+
+// Keep the main frame on allowed pages. Decided on the response, because only
+// there does WebKit say whether it is the main frame (iframes are left alone).
+static gboolean hfdDecidePolicy(WebKitWebView *view, WebKitPolicyDecision *decision,
+                                WebKitPolicyDecisionType type, gpointer data) {
+	if (type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
+		return FALSE;
+	}
+	WebKitResponsePolicyDecision *r = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+	if (!webkit_response_policy_decision_is_main_frame_main_resource(r)) {
+		return FALSE;
+	}
+	const char *uri = webkit_uri_request_get_uri(webkit_response_policy_decision_get_request(r));
+	if (hfdGoOnNavigate((char *)uri)) {
+		return FALSE;
+	}
+	webkit_policy_decision_ignore(decision);
+	return TRUE;
 }
 
 // "a\nb\nc" → gchar** NULL-terminated (caller g_strfreev).
@@ -82,9 +104,14 @@ static gboolean hfdScriptMessageCallback(WebKitUserContentManager *manager,
 	return TRUE;
 }
 
-static gboolean hfdPumpCallback(gpointer data) {
-	hfdGoOnPump();
-	return G_SOURCE_CONTINUE;
+static gboolean hfdIdleCallback(gpointer data) {
+	hfdGoOnIdle();
+	return G_SOURCE_REMOVE;
+}
+
+// g_idle_add is thread-safe and never blocks.
+static void hfdScheduleIdle(void) {
+	g_idle_add(hfdIdleCallback, NULL);
 }
 
 static WebKitWebView *hfdBootstrap(int width, int height, const char *title, int devtools,
@@ -111,6 +138,8 @@ static WebKitWebView *hfdBootstrap(int width, int height, const char *title, int
 	webkit_user_content_manager_register_script_message_handler_with_reply(hfdUcm, "hfd", NULL);
 	g_signal_connect(hfdUcm, "script-message-with-reply-received::hfd",
 	                 G_CALLBACK(hfdScriptMessageCallback), NULL);
+
+	g_signal_connect(hfdView, "decide-policy", G_CALLBACK(hfdDecidePolicy), NULL);
 
 	// Inject the hfd.js runtime automatically (DOCUMENT_START) — the frontend
 	// doesn't need a manual <script src>; works with both Assets and DevURL (dev server).
@@ -144,18 +173,18 @@ static WebKitWebView *hfdBootstrap(int width, int height, const char *title, int
 	}
 
 	g_signal_connect(hfdWin, "destroy", G_CALLBACK(hfdWindowDestroy), NULL);
-	g_timeout_add(10, hfdPumpCallback, NULL);
 
 	return hfdView;
 }
 
-// Must only be called on the GTK main thread (the pump takes care of that).
+// Must only be called on the GTK main thread (uiQueue takes care of that).
 static void hfdEvaluate(void *view, const char *script, gssize length) {
 	webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(view), script, length,
 	                                    NULL, NULL, NULL, NULL, NULL);
 }
 
-static void hfdFinishRequest(void *request, void *data, gssize length, const char *mime) {
+static void hfdFinishRequest(void *request, void *data, gssize length, const char *mime,
+                             const char *csp) {
 	GInputStream *stream;
 	if (length > 0) {
 		gchar *copy = g_memdup2(data, length);
@@ -163,7 +192,16 @@ static void hfdFinishRequest(void *request, void *data, gssize length, const cha
 	} else {
 		stream = g_memory_input_stream_new();
 	}
-	webkit_uri_scheme_request_finish(WEBKIT_URI_SCHEME_REQUEST(request), stream, length, mime);
+	WebKitURISchemeResponse *response = webkit_uri_scheme_response_new(stream, length);
+	webkit_uri_scheme_response_set_content_type(response, mime);
+	if (csp != NULL && csp[0] != '\0') {
+		SoupMessageHeaders *headers = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
+		soup_message_headers_append(headers, "Content-Security-Policy", csp);
+		webkit_uri_scheme_response_set_http_headers(response, headers); // takes ownership
+	}
+	webkit_uri_scheme_request_finish_with_response(WEBKIT_URI_SCHEME_REQUEST(request), response);
+	g_object_unref(response);
+	g_object_unref(stream);
 }
 
 static const char *hfdRequestGetURI(void *request) {
@@ -303,21 +341,31 @@ static void hfdAddFilters(GtkFileChooser *chooser, const char *serialized) {
 	}
 }
 
+// GTK_RESPONSE_NONE means the dialog was already destroyed (along with the main
+// window); destroying it again would touch freed memory.
+static void hfdDisposeDialog(GtkWidget *dlg, int resp) {
+	if (resp != GTK_RESPONSE_NONE) {
+		gtk_widget_destroy(dlg);
+	}
+}
+
 static char *hfdDialogOpenFile(const char *title, const char *filters, const char *startDir) {
 	GtkWidget *dlg = gtk_file_chooser_dialog_new(
 		title, GTK_WINDOW(hfdWin), GTK_FILE_CHOOSER_ACTION_OPEN,
 		"_Cancel", GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, NULL);
 
+	gtk_window_set_destroy_with_parent(GTK_WINDOW(dlg), TRUE);
 	hfdAddFilters(GTK_FILE_CHOOSER(dlg), filters);
 	if (startDir != NULL && startDir[0] != '\0') {
 		gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), startDir);
 	}
 
 	char *result = NULL;
-	if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+	int resp = gtk_dialog_run(GTK_DIALOG(dlg));
+	if (resp == GTK_RESPONSE_ACCEPT) {
 		result = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg)); // g_free
 	}
-	gtk_widget_destroy(dlg);
+	hfdDisposeDialog(dlg, resp);
 	return result;
 }
 
@@ -326,16 +374,18 @@ static char *hfdDialogSaveFile(const char *title, const char *suggested) {
 		title, GTK_WINDOW(hfdWin), GTK_FILE_CHOOSER_ACTION_SAVE,
 		"_Cancel", GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_ACCEPT, NULL);
 
+	gtk_window_set_destroy_with_parent(GTK_WINDOW(dlg), TRUE);
 	gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
 	if (suggested != NULL && suggested[0] != '\0') {
 		gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), suggested);
 	}
 
 	char *result = NULL;
-	if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+	int resp = gtk_dialog_run(GTK_DIALOG(dlg));
+	if (resp == GTK_RESPONSE_ACCEPT) {
 		result = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
 	}
-	gtk_widget_destroy(dlg);
+	hfdDisposeDialog(dlg, resp);
 	return result;
 }
 
@@ -351,8 +401,9 @@ static int hfdDialogMessage(const char *title, const char *message, int level) {
 	GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(hfdWin), GTK_DIALOG_MODAL,
 	                                        t, btns, "%s", message);
 	gtk_window_set_title(GTK_WINDOW(dlg), title);
+	gtk_window_set_destroy_with_parent(GTK_WINDOW(dlg), TRUE);
 	int resp = gtk_dialog_run(GTK_DIALOG(dlg));
-	gtk_widget_destroy(dlg);
+	hfdDisposeDialog(dlg, resp);
 	return (resp == GTK_RESPONSE_OK || resp == GTK_RESPONSE_ACCEPT || resp == GTK_RESPONSE_YES) ? 1 : 0;
 }
 */
@@ -417,14 +468,22 @@ type scriptMsg struct {
 	reply   unsafe.Pointer
 }
 
+// maxPendingEvents is how many Emit calls may wait for the UI thread before
+// Emit blocks its caller. Replies are not limited: the goroutines posting them
+// must never block, and their number is bounded by the calls JS has made.
+const maxPendingEvents = 1024
+
 type engine struct {
 	opts           Options
 	view           unsafe.Pointer
 	token          string           // per-launch capability token (layer 3)
 	allowed        []*regexp.Regexp // AllowOrigins — the page URI must match one pattern
+	navigable      []*regexp.Regexp // where the main frame may go
 	schemeRequests chan unsafe.Pointer
 	messages       chan scriptMsg
-	uiTasks        chan func() // run on the GTK main thread via the pump
+	ui             uiQueue       // work for the GTK main thread
+	eventSlots     chan struct{} // bounds the events waiting in ui
+	dialogMu       sync.Mutex    // one modal dialog at a time
 	done           chan struct{}
 	closeOnce      sync.Once
 }
@@ -435,26 +494,6 @@ var _ = fs.FS(nil) // keep the fs import (unix backend uses it in Options.Assets
 // with all callbacks because callbacks only fire once gtk_main is running).
 var gtkEngine *engine
 
-// globRegexp converts a pattern with '*' (any string, including '/') → regexp.
-func globRegexp(pattern string) *regexp.Regexp {
-	parts := strings.Split(pattern, "*")
-	var b strings.Builder
-	b.WriteString("^")
-	for i, p := range parts {
-		b.WriteString(regexp.QuoteMeta(p))
-		if i < len(parts)-1 {
-			b.WriteString(".*")
-		}
-	}
-	b.WriteString("$")
-	re, err := regexp.Compile(b.String())
-	if err != nil {
-		// a pattern can hardly fail to compile (QuoteMeta is safe); if it does → reject.
-		return regexp.MustCompile(`^\x00\x00$`)
-	}
-	return re
-}
-
 // newToken generates a per-launch token (crypto/rand, 32 bytes, hex).
 func newToken() string {
 	buf := make([]byte, 32)
@@ -462,15 +501,8 @@ func newToken() string {
 	return hex.EncodeToString(buf)
 }
 
-func (e *engine) uriAllowed(uri string) bool {	if len(e.allowed) == 0 {
-		return false
-	}
-	for _, re := range e.allowed {
-		if re.MatchString(uri) {
-			return true
-		}
-	}
-	return false
+func (e *engine) uriAllowed(uri string) bool {
+	return matchesAny(e.allowed, uri)
 }
 
 func newEngine(opts Options) backend {
@@ -478,7 +510,8 @@ func newEngine(opts Options) backend {
 		opts:           opts,
 		schemeRequests: make(chan unsafe.Pointer, 32),
 		messages:       make(chan scriptMsg, 64),
-		uiTasks:        make(chan func(), 256),
+		ui:             uiQueue{schedule: func() { C.hfdScheduleIdle() }},
+		eventSlots:     make(chan struct{}, maxPendingEvents),
 		done:           make(chan struct{}),
 	}
 }
@@ -500,29 +533,32 @@ func (e *engine) run() error {
 	menuC := C.CString(menuSerialized(e.opts))
 	defer C.free(unsafe.Pointer(menuC))
 
-	// AllowOrigins: nil → default hfd://app/* (+ devURL/* when dev).
-	// compile glob '*' patterns into a regexp.
-	origins := e.opts.AllowOrigins
-	if origins == nil {
-		origins = []string{"hfd://app/*"}
-		if e.opts.DevURL != "" {
-			origins = append(origins, e.opts.DevURL+"/*")
-		}
+	// AllowOrigins: nil → hfd://app/* (+ the DevURL origin when set).
+	origins := bridgeOrigins(e.opts)
+	e.allowed = compileOrigins(origins)
+	e.navigable = compileOrigins(navigationOrigins(e.opts))
+	injectAt := make([]string, len(origins))
+	exact := make([]string, len(origins))
+	for i, p := range origins {
+		injectAt[i] = webkitPattern(p)
+		exact[i] = e.allowed[i].String()
 	}
-	e.allowed = make([]*regexp.Regexp, 0, len(origins))
-	for _, p := range origins {
-		e.allowed = append(e.allowed, globRegexp(p))
-	}
-	allowListC := C.CString(strings.Join(origins, "\n"))
+	allowListC := C.CString(strings.Join(injectAt, "\n"))
 	defer C.free(unsafe.Pointer(allowListC))
 
-	// Per-launch capability token: only our runtime knows the token
-	// (injected via user script). Every IPC must carry the correct token to be accepted.
+	// Per-launch capability token: only our runtime knows it (layer 3). The
+	// config is a const inside a closure, so page scripts cannot read it.
 	e.token = newToken()
-	runtimeWithCfg := fmt.Sprintf("window.__HFD_CONFIG = { token: %q, csp: %q };", e.token, e.opts.CSP) +
-		"\n" + string(runtimeJS)
+	cfg, err := json.Marshal(map[string]any{"token": e.token, "allow": exact})
+	if err != nil {
+		return err
+	}
+	runtimeWithCfg := "(() => {\nconst __HFD_CONFIG = " + string(cfg) + ";\n" + string(runtimeJS) + "\n})();"
 	runtimeC := C.CString(runtimeWithCfg)
 	defer C.free(unsafe.Pointer(runtimeC))
+	if e.opts.CSP != "" && e.opts.DevURL != "" {
+		fmt.Fprintln(os.Stderr, "hfd: Options.CSP covers hfd:// pages only; set headers on the dev server to test a policy there")
+	}
 
 	devtools := 0
 	if e.opts.Debug {
@@ -574,14 +610,27 @@ func hfdGoOnSchemeRequest(request unsafe.Pointer) {
 	gtkEngine.schemeRequests <- request
 }
 
-//export hfdGoOnPump
-func hfdGoOnPump() {
-	gtkEngine.drainUI()
+//export hfdGoOnIdle
+func hfdGoOnIdle() {
+	// after the window is gone, queued work must not touch the webview
+	if !gtkEngine.isClosed() {
+		gtkEngine.ui.runNext()
+	}
 }
 
 //export hfdGoOnWindowClosed
 func hfdGoOnWindowClosed() {
 	gtkEngine.markClosed()
+}
+
+//export hfdGoOnNavigate
+func hfdGoOnNavigate(uri *C.char) C.int {
+	u := C.GoString(uri)
+	if matchesAny(gtkEngine.navigable, u) {
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "hfd: blocked navigation to %q (see Options.AllowNavigation)\n", u)
+	return 0
 }
 
 //export hfdGoOnMenu
@@ -690,17 +739,17 @@ func argsOrEmpty(raw json.RawMessage) string {
 	return string(raw)
 }
 
-// reply — must run on the GTK main thread → push through uiTasks.
+// reply — must run on the GTK main thread → post it to the UI queue.
 func (e *engine) reply(m scriptMsg, data []byte) {
 	if e.isClosed() {
 		C.hfdReleaseScriptReply(m.reply, m.jscCtx)
 		return
 	}
-	e.uiTasks <- func() {
+	e.ui.post(func() {
 		jsonC := C.CString(string(data))
 		C.hfdReplyJSON(m.reply, m.jscCtx, jsonC)
 		C.free(unsafe.Pointer(jsonC))
-	}
+	})
 }
 
 func (e *engine) replyErr(m scriptMsg, msg string) {
@@ -708,11 +757,11 @@ func (e *engine) replyErr(m scriptMsg, msg string) {
 		C.hfdReleaseScriptReply(m.reply, m.jscCtx)
 		return
 	}
-	e.uiTasks <- func() {
+	e.ui.post(func() {
 		msgC := C.CString(msg)
 		C.hfdReplyError(m.reply, m.jscCtx, msgC)
 		C.free(unsafe.Pointer(msgC))
-	}
+	})
 }
 
 // ---- Go → JS: emit ----------------------------------------------------------
@@ -726,11 +775,17 @@ func (e *engine) emit(name string, payload any) error {
 		return nil
 	}
 	script := fmt.Sprintf("window.hfd._emit(%q, %s)", name, string(data))
-	e.uiTasks <- func() {
+	select {
+	case e.eventSlots <- struct{}{}: // Emit is never called on the GTK thread by hfd itself
+	case <-e.done:
+		return nil
+	}
+	e.ui.post(func() {
+		<-e.eventSlots
 		scriptC := C.CString(script)
 		C.hfdEvaluate(e.view, scriptC, C.gssize(len(script)))
 		C.free(unsafe.Pointer(scriptC))
-	}
+	})
 	return nil
 }
 
@@ -786,13 +841,15 @@ func (e *engine) serveScheme(req unsafe.Pointer) {
 }
 
 func (e *engine) finish(req unsafe.Pointer, data []byte, mime string) {
-	e.uiTasks <- func() {
+	e.ui.post(func() {
 		dataC := C.CBytes(data)
 		mimeC := C.CString(mime)
-		C.hfdFinishRequest(req, dataC, C.gssize(len(data)), mimeC)
+		cspC := C.CString(e.opts.CSP)
+		C.hfdFinishRequest(req, dataC, C.gssize(len(data)), mimeC, cspC)
+		C.free(unsafe.Pointer(cspC))
 		C.free(unsafe.Pointer(dataC))
 		C.free(unsafe.Pointer(mimeC))
-	}
+	})
 }
 
 func (e *engine) finishText(req unsafe.Pointer, text string) {
@@ -828,25 +885,10 @@ const defaultIndexHTML = `<!doctype html>
 <style>body{font-family:sans-serif;background:#16181d;color:#e8e9ec;display:grid;place-items:center;height:100vh;margin:0}code{background:#24272e;padding:2px 6px;border-radius:4px}</style>
 </head><body><div><h1>HFD is running</h1><p>This is the default index page — configure <code>Options.Assets</code> to load your app.</p></div></body></html>`
 
-// ---- pump: wait for and drain tasks on the main thread -----------------------------------
-
-func (e *engine) drainUI() {
-	for {
-		select {
-		case f := <-e.uiTasks:
-			if e.isClosed() {
-				return
-			}
-			f()
-		default:
-			return
-		}
-	}
-}
-
 // ---- native API: clipboard / dialog / title / close --------------------------
-// Methods push a task onto the main thread (GTK may only touch the UI there) and wait for
-// the result. If the app closes midway → return an "app has closed" error, no deadlock.
+// Methods post a task to the main thread (GTK may only touch the UI there) and wait for
+// the result. Never call them from the main thread itself. If the app closes
+// midway → return an "app has closed" error, no deadlock.
 
 func (e *engine) onMain[T any](run func() T) (T, error) {
 	var zero T
@@ -854,7 +896,7 @@ func (e *engine) onMain[T any](run func() T) (T, error) {
 		return zero, fmt.Errorf("hfd: app has closed")
 	}
 	ch := make(chan T, 1)
-	e.uiTasks <- func() { ch <- run() } // uiTasks buffered at 256 — non-blocking
+	e.ui.post(func() { ch <- run() })
 	select {
 	case v := <-ch:
 		return v, nil
@@ -888,6 +930,8 @@ func (e *engine) getClipboard() (string, error) {
 }
 
 func (e *engine) openFileDialog(title, serializedFilters, startDir string) (string, bool, error) {
+	e.dialogMu.Lock()
+	defer e.dialogMu.Unlock()
 	path, err := e.onMain(func() *C.char {
 		t := C.CString(title)
 		defer C.free(unsafe.Pointer(t))
@@ -908,6 +952,8 @@ func (e *engine) openFileDialog(title, serializedFilters, startDir string) (stri
 }
 
 func (e *engine) saveFileDialog(title, suggestedName string) (string, bool, error) {
+	e.dialogMu.Lock()
+	defer e.dialogMu.Unlock()
 	path, err := e.onMain(func() *C.char {
 		t := C.CString(title)
 		defer C.free(unsafe.Pointer(t))
@@ -926,6 +972,8 @@ func (e *engine) saveFileDialog(title, suggestedName string) (string, bool, erro
 }
 
 func (e *engine) showMessage(title, message string, level int) (bool, error) {
+	e.dialogMu.Lock()
+	defer e.dialogMu.Unlock()
 	ok, err := e.onMain(func() C.int {
 		t := C.CString(title)
 		defer C.free(unsafe.Pointer(t))

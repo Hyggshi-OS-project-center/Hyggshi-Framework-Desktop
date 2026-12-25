@@ -20,31 +20,52 @@ function check(label: string, ok: boolean, detail?: string, hint?: string): bool
 	return ok;
 }
 
+// Minimum Go version the project's go.mod asks for, e.g. "1.27".
+function requiredGo(appDir: string): string | null {
+	try {
+		return readFileSync(join(appDir, "go.mod"), "utf8").match(/^go\s+(\d+\.\d+)/m)?.[1] ?? null;
+	} catch {
+		return null;
+	}
+}
+
+export function goTooOld(versionLine: string, required: string): boolean {
+	const have = versionLine.match(/go(\d+)\.(\d+)/);
+	const [major = 0, minor = 0] = required.split(".").map(Number);
+	if (!have) return false; // unknown format (devel builds): don't block
+	return Number(have[1]) < major || (Number(have[1]) === major && Number(have[2]) < minor);
+}
+
 export function runDoctor(dir: string): number {
 	const cfg = loadConfig(dir);
 	const env = goEnv();
 
 	console.log(`▸ hfd doctor — app ${cfg.appDir}\n`);
+	let allGood = true;
+	const need = (...args: Parameters<typeof check>): void => {
+		if (!check(...args)) allGood = false;
+	};
 
 	// 1. Go toolchain
 	const goVer = probe("go", ["version"]);
-	check("Go toolchain", goVer !== null, goVer ?? "not found",
-		"install Go (or set PATH); hfd-cli also probes ~/.local/go/bin");
+	const wantGo = requiredGo(cfg.appDir) ?? "1.27";
+	need("Go toolchain", goVer !== null && !goTooOld(goVer, wantGo), goVer ?? "not found",
+		`install Go ${wantGo}+ (or set PATH); hfd-cli also probes ~/.local/go/bin`);
 
 	// 2. Node (needed by hfd-cli itself / vite dev)
 	const nodeVer = probe("node", ["--version"]);
-	check("Node.js", nodeVer !== null, nodeVer ?? "not found", "node >= 18 recommended");
+	need("Node.js", nodeVer !== null, nodeVer ?? "not found", "node >= 18 recommended");
 
 	// 3. Linux native stack
 	if (process.platform === "linux") {
 		const gtk = probe("pkg-config", ["--modversion", "gtk+-3.0"]);
-		check("GTK3 dev (gtk+-3.0)", gtk !== null, gtk ?? "missing pkg-config/package",
+		need("GTK3 dev (gtk+-3.0)", gtk !== null, gtk ?? "missing pkg-config/package",
 			"sudo apt install libgtk-3-dev");
 		const webkit = probe("pkg-config", ["--modversion", "webkit2gtk-4.1"]);
-		check("WebKitGTK 4.1 dev", webkit !== null, webkit ?? "missing",
+		need("WebKitGTK 4.1 dev", webkit !== null, webkit ?? "missing",
 			"sudo apt install libwebkit2gtk-4.1-dev libsoup-3.0-dev");
 		const soup = probe("pkg-config", ["--modversion", "libsoup-3.0"]);
-		check("libsoup 3.0 dev", soup !== null, soup ?? "missing", "sudo apt install libsoup-3.0-dev");
+		need("libsoup 3.0 dev", soup !== null, soup ?? "missing", "sudo apt install libsoup-3.0-dev");
 
 		// 4. tray host (optional)
 		let watcher = false;
@@ -69,7 +90,6 @@ export function runDoctor(dir: string): number {
 
 	// 5. project config sanity
 	console.log("");
-	let allGood = true;
 	if (!existsSync(join(cfg.appDir, "go.mod"))) {
 		allGood = false;
 		check("project go.mod", false, "missing", "is this an HFD app dir?");

@@ -51,10 +51,10 @@ Windows/macOS builds are not enabled yet (scaffold only) — see `docs/PHASE5-BA
 |---|---|
 | `hfd new <name> [--react|--vue]` | scaffold a new app into `./<name>` (go.mod + frontend + hfd.json) |
 | `hfd bindings` | runs `HFD_CODEGEN=bindings go run .` → schema JSON → `bindings.d.ts` + `bindings.js` into `bindingsDir` |
-| `hfd build` | `hfd bindings` + `go build` (uses `goBuild` from hfd.json) |
+| `hfd build` | `hfd bindings` (if the app uses `BindTyped`) + frontend build + `go build` (uses `goBuild` from hfd.json) |
 | `hfd dev` | starts the dev server (vite/npm) + builds Go with `HFD_DEV_URL` — HMR without app restart |
 | `hfd doctor` | checks the build environment (Go/node/GTK3/WebKitGTK/libsoup/tray host) |
-| `hfd package` | builds the app + assembles an installable .deb (`usr/local/bin/<bin>` + `.desktop`) |
+| `hfd package` | builds the app + assembles an installable .deb (`usr/bin/<bin>` + `.desktop`; set `package.version`, `package.maintainer`, `package.icon` in hfd.json) |
 
 ## Main API (Go)
 
@@ -63,12 +63,13 @@ hfd.Run(hfd.Options{
     Title:  "Demo", Width: 880, Height: 700,
     Assets: assets,                         // go:embed embed.FS
     AllowOrigins: []string{"hfd://app/*"},  // nil → defaults to hfd://app/* (+devURL)
-    CSP:    "default-src hfd://app/",       // injects <meta> at DOCUMENT_START
+    AllowNavigation: nil,                   // extra pages the window may load (no bridge)
+    CSP:    "default-src hfd://app/",       // header on hfd:// pages (blocks inline script/style)
     Menu:   []hfd.MenuItem{{Label: "Support", Action: "about"}},
     Debug:  true,                           // inspector + IPC logging
 })
 
-hfd.BindTyped("Greet", func(ctx hfd.Context, name string) (string, error) { ... })
+hfd.BindTyped("Greet", func(in GreetArgs) (GreetResult, error) { ... })
 hfd.Emit("tick", map[string]any{"count": n})
 
 hfd.SetClipboard / GetClipboard

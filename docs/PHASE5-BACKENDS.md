@@ -20,7 +20,7 @@ Merge PR-by-PR as environments become available.
 - **Same runtime JS** `runtime/hfd.js`: WebKit platforms (macOS) use it as-is;
   WebView2 wraps `chrome.webview.postMessage` with a tiny shim so the bridge
   keeps the same shape. Frontend + codegen are platform-agnostic.
-- **Same security model**: per-launch token + origin allowlist + CSP meta.
+- **Same security model**: per-launch token + origin allowlist + navigation policy + CSP header.
 - **DevURL**: the webview loads the dev server URL — `hfd dev` logic is unchanged.
 
 ## Windows — WebView2

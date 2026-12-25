@@ -3,8 +3,9 @@
 // Scaffolds a fresh HFD project (react or vue + vite). The bundled template
 // uses BindTyped + @hfd/react; go.mod replaces the core by a relative path
 // configured with --core.
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export type Template = "react" | "vue";
 
@@ -361,14 +362,31 @@ function safeModule(name: string): string {
 	return name.replace(/[^a-zA-Z0-9_-]/g, "").replace(/^_+/, "") || "hfdapp";
 }
 
+// A go.mod / package.json path from `from` to `to`, always starting with ./ or ../
+function relPath(from: string, to: string): string {
+	const rel = relative(from, to).split(sep).join("/");
+	return rel.startsWith("../") ? rel : `./${rel}`;
+}
+
 export async function runNew(name: string, opts: NewOptions = {}): Promise<void> {
-	const { template = "react", corePath = "../../core" } = opts;
+	const { template = "react" } = opts;
 	const moduleName = safeModule(name);
 	const target = resolve(process.cwd(), name);
+	// Default: the core shipped next to this CLI, wherever the app is created.
+	// --core is relative to the new app directory, as written into go.mod.
+	const core = opts.corePath
+		? resolve(target, opts.corePath)
+		: fileURLToPath(new URL("../../core", import.meta.url));
+	if (!existsSync(join(core, "go.mod"))) {
+		console.warn(`hfd: no HFD core at ${core} — fix the replace line in go.mod, or pass --core`);
+	}
+	const coreRel = opts.corePath ?? relPath(target, core);
+	const goModPath = coreRel.includes(" ") ? JSON.stringify(coreRel) : coreRel;
+	const reactRel = relPath(join(target, "frontend"), join(core, "..", "packages", "react"));
 	if (template === "react") {
-		writeFiles(target, reactTemplates(name, "hfd/" + moduleName, corePath, "../../../packages/react"));
+		writeFiles(target, reactTemplates(name, "hfd/" + moduleName, goModPath, reactRel));
 	} else if (template === "vue") {
-		writeFiles(target, vueTemplates(name, "hfd/" + moduleName, corePath));
+		writeFiles(target, vueTemplates(name, "hfd/" + moduleName, goModPath));
 	} else {
 		throw new Error(`unknown template: ${template} (react or vue)`);
 	}

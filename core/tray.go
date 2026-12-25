@@ -2,45 +2,36 @@ package hfd
 
 import "errors"
 
-// TrayItem is an item in the tray menu.
-// Action is an arbitrary string — when the user clicks the item, the app
-// receives the "tray" event with the payload {"action": Action} (listen via hfd.On).
+// TrayItem is one item in the system tray context menu.
+// When the user clicks the item, the app receives the "tray" event
+// with payload {"action": Action}.
 type TrayItem struct {
 	Label  string
 	Action string
 }
 
-// TrayOptions describes the tray icon + tooltip + menu.
+// TrayOptions describes the system tray icon, tooltip, and menu.
 //
 // IconPath: an image path OR an icon name in the system theme.
-//   - empty            → default icon "applications-system"
-//   - "system-search" (no '/', no file extension) → used as the theme IconName
-//   - "/path/icon.png" → the containing directory is added to IconThemePath,
-//     the file name (without extension) as IconName — supports the fallback
-//     of many hosts.
+//   - empty string            → default icon "applications-system"
+//   - "system-search"         → used as the theme IconName (no '/', no ext)
+//   - "/path/to/icon.png"     → directory is added to IconThemePath,
+//     file name (without ext) as IconName
 type TrayOptions struct {
 	IconPath string
 	Tooltip  string
 	Items    []TrayItem
 }
 
-// trayBackend is an optional interface — whatever backend supports tray implements it.
-type trayBackend interface {
-	setTray(TrayOptions) error
-}
-
-// SetTray registers the tray icon (StatusNotifierItem on Linux desktops).
+// SetTray registers the system tray icon (StatusNotifierItem on Linux).
 //
-// Linux: needs to be built with `-tags hfd_tray` (enables the godbus dep).
-// Left click on the icon → "tray" event {action:"__activate"}; click on a menu
-// item → "tray" event {action:<Action of the item>}. The host must be an SNI-capable
-// shell (GNOME needs the AppIndicator extension; KDE/LXQt/XFCE have it built in).
+// Linux: must be built with `-tags hfd_tray` (enables the godbus dependency).
+// Left-click on the icon → "tray" event {action:"__activate"};
+// click on a menu item → "tray" event {action:<Action>}.
 func SetTray(opts TrayOptions) error {
-	curMu.Lock()
-	b := curBackend
-	curMu.Unlock()
-	if b == nil {
-		return errors.New("hfd: SetTray before Run")
+	b, err := getBackend()
+	if err != nil {
+		return err
 	}
 	tb, ok := b.(trayBackend)
 	if !ok {

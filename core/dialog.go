@@ -1,8 +1,8 @@
 package hfd
 
-// Native dialog file — shows a modal over GTK (blocking the UI event loop
-// until selection or cancel). Callable from a handler goroutine (IPC) or a
-// separate goroutine.
+// Native file dialogs — modal over the window. The call blocks its goroutine
+// until selection or cancel, while IPC and events keep flowing. Dialogs open one
+// at a time. Callable from a handler goroutine (IPC) or a separate goroutine.
 
 import "errors"
 

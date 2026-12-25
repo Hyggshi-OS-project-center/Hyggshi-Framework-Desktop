@@ -17,10 +17,10 @@ Commands:
                        reads the schema via 'HFD_CODEGEN=bindings go run .'
   hfd build [dir]      Build the frontend, then the Go binary → build/bin/
   hfd dev    [dir]     Run dev server (vite...) + wire HFD_DEV_URL
-  hfd new    <name> [--template react|vue] [--core path]
+  hfd new    <name> [--react|--vue] [--core path]
                        Scaffold a fresh HFD project (default: react + vite)
   hfd doctor [dir]     Check the build environment (Go/node/GTK/WebKitGTK/tray)
-  hfd package [dir]    Build + assemble an installable .deb (usr/local/bin + .desktop)
+  hfd package [dir]    Build + assemble an installable .deb (usr/bin + .desktop)
   hfd help             Show this help
 
 Configure via 'hfd.json' in the project dir:
@@ -35,13 +35,15 @@ Configure via 'hfd.json' in the project dir:
 export async function main(argv) {
     if (argv[0] === "new") {
         const rest = argv.slice(1);
-        const name = rest.find((a) => !a.startsWith("-"));
-        const flag = (n, dflt) => {
+        const valueFlags = ["--template", "--core"];
+        const name = rest.find((a, i) => !a.startsWith("-") && !valueFlags.includes(rest[i - 1] ?? ""));
+        const flag = (n) => {
             const i = rest.indexOf(n);
-            return i >= 0 && rest[i + 1] ? rest[i + 1] : dflt;
+            return i >= 0 ? rest[i + 1] : undefined;
         };
-        const template = flag("--template", "react");
-        const corePath = flag("--core", "../../core");
+        const shorthand = rest.includes("--vue") ? "vue" : "react";
+        const template = flag("--template") ?? shorthand;
+        const corePath = flag("--core");
         if (!name) {
             console.error("hfd new needs <name> — usage: hfd new myapp --template react");
             process.exit(1);

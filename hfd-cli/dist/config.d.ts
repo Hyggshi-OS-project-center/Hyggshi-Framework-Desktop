@@ -15,6 +15,11 @@ export interface HfdJSON {
     package?: {
         name?: string;
         description?: string;
+        version?: string;
+        /** "Name <email>" */
+        maintainer?: string;
+        /** .png or .svg, relative to the app directory */
+        icon?: string;
     };
 }
 export interface HfdConfig {

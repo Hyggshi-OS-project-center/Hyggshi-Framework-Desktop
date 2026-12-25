@@ -12,20 +12,18 @@
 
 	if (window.hfd) return; // idempotent — never inject twice
 
-	const cfg = window.__HFD_CONFIG || { token: "", csp: "" };
+	// Go wraps this file in a closure that defines __HFD_CONFIG.
+	const cfg = typeof __HFD_CONFIG === "undefined" ? { token: "" } : __HFD_CONFIG;
 
-	// CSP: insert <meta http-equiv=Content-Security-Policy> very early (DOCUMENT_START
-	// runs before any page script) so the CSP covers the whole page.
-	if (cfg.csp) {
-		try {
-			const meta = document.createElement("meta");
-			meta.httpEquiv = "Content-Security-Policy";
-			meta.content = cfg.csp;
-			(document.head || document.documentElement).appendChild(meta);
-		} catch (e) {
-			console.error("[hfd] CSP injection error:", e);
-		}
-	}
+	// WebKit's allow list ignores ports, so check the exact origin here.
+	if (cfg.allow && !cfg.allow.some((re) => new RegExp(re).test(location.href))) return;
+
+	// Captured before any page script runs, so replacing these later cannot
+	// intercept the token.
+	const handler = window.webkit.messageHandlers.hfd;
+	const post = handler.postMessage.bind(handler);
+	const stringify = JSON.stringify;
+	const token = stringify(cfg.token);
 
 	console.log("[hfd] runtime injected via user script");
 	const listeners = new Map();
@@ -37,8 +35,12 @@
 		 * @param {any}    args  payload (JSON-serializable)
 		 */
 		call(name, args) {
-			return window.webkit.messageHandlers.hfd.postMessage(
-				JSON.stringify({ type: "call", name, args: args === undefined ? null : args, token: cfg.token })
+			// Joined as strings: no object holding the token ever reaches
+			// stringify, where a page's toJSON hook could see it.
+			return post(
+				'{"type":"call","name":' + stringify(name) +
+				',"args":' + (stringify(args) ?? "null") +
+				',"token":' + token + "}"
 			);
 		},
 

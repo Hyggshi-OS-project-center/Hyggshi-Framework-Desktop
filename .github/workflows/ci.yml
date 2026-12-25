@@ -29,6 +29,9 @@ jobs:
             git diff -- dist | head
             exit 1
           fi
+      - name: CLI tests
+        working-directory: hfd-cli
+        run: npm test
       - name: Smoke test
         run: |
           node hfd-cli/bin/hfd.mjs help
@@ -57,6 +60,14 @@ jobs:
       - name: go build (-tags hfd_tray)
         working-directory: core
         run: go build -tags hfd_tray ./...
+      - name: go test (real GTK window under Xvfb)
+        working-directory: core
+        env:
+          # the WebKit sandbox cannot start on hosted runners
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xauth
+          xvfb-run -a go test -race -count=1 ./...
 
   # 3. Examples end-to-end: bindings codegen + frontend build + Go build
   #    through the CLI itself (the same flow users run), then package a .deb

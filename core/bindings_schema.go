@@ -51,7 +51,7 @@ func buildBindingsSchema() []byte {
 	copy(entries, typedEntries)
 	typedMu.Unlock()
 
-	s := bindingsSchema{}
+	s := bindingsSchema{Bindings: []bindingSchema{}} // [] rather than null
 	for _, e := range entries {
 		seen := map[reflect.Type]bool{}
 		s.Bindings = append(s.Bindings, bindingSchema{
